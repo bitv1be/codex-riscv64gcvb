@@ -1,0 +1,369 @@
+# Manual, GitHub-hosted CI. No account login, secrets, release publishing or board access.
+# Save as .github/workflows/codex-rv2.yml on the default branch.
+name: Codex for Orange Pi RV2 (glibc)
+run-name: Codex 0.177.3 / ${{ inputs.isa }} / full package = ${{ inputs.bundle }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      isa:
+        description: Target ISA (RV64GC for diagnostics if LLVM fails with RVV)
+        type: choice
+        options: [rv64gcvb, rv64gc]
+        default: rv64gcvb
+        required: true
+      bundle:
+        description: Also build the V8 Code Mode host and assemble a package
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CODEX_REV: 58a34cdec07973026e933ce8ee6d436df11d22b9
+  VERSION: '0.177.3'
+  ISA: ${{ inputs.isa }}
+  TARGET: riscv64gc-unknown-linux-gnu
+  CARGO_NET_RETRY: '4'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.bundle && '["cli","v8"]' || '["cli"]') }}
+    env:
+      PART: ${{ matrix.part }}
+    steps:
+      - name: Fetch the unmodified OpenAI release
+        run: |
+          set -euo pipefail
+          git init -q upstream
+          cd upstream
+          git remote add origin https://github.com/openai/codex.git
+          git fetch --depth=1 --no-tags origin "refs/tags/rust-v$VERSION"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CODEX_REV"
+          git submodule update --init --recursive
+          test -f codex-rs/Cargo.lock
+          git log -1 --oneline
+
+      - name: Make space on the disposable GitHub runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          # Large V8 source checkout. Only remove unused SDKs on this hosted VM.
+          if (( $(df -Pk . | awk 'END {print $4}') < 36000000 )); then
+            sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
+          fi
+          df -h .
+
+      - name: Install host tools and the GNU cross compiler
+        run: |
+          set -euo pipefail
+          # Recent V8 libc++ headers require libclang >= 21.1 for bindgen.
+          if [[ $PART == v8 ]]; then
+            key="$RUNNER_TEMP/llvm.asc"
+            curl --fail --silent --show-error --retry 4 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+            fingerprint=$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="fpr" && !n++ {print $10}')
+            test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+            sudo install -m644 "$key" /usr/share/keyrings/rv2-llvm.asc
+            echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/rv2-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+              sudo tee /etc/apt/sources.list.d/rv2-llvm.list
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake ninja-build python3 python3-setuptools \
+            clang libclang-dev lld llvm libssl-dev libcap-dev libseccomp-dev \
+            protobuf-compiler g++-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            binutils-riscv64-linux-gnu qemu-user file xz-utils zstd
+          if [[ $PART == v8 ]]; then
+            sudo apt-get install -y --no-install-recommends libclang-22-dev clang-22 lld-22
+            echo "LIBCLANG_PATH=/usr/lib/llvm-22/lib" >> "$GITHUB_ENV"
+            echo "RUSTY_V8_BINDGEN_RESOURCE_DIR=$(clang-22 -print-resource-dir)" >> "$GITHUB_ENV"
+          fi
+          tc=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/codex-rs/rust-toolchain.toml","rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$tc" --profile minimal --target "$TARGET"
+          echo "RUSTUP_TOOLCHAIN=$tc" >> "$GITHUB_ENV"
+          rustc "+$tc" -Vv
+          riscv64-linux-gnu-gcc --version
+          qemu-riscv64 --version
+          # Do not install RISC-V libraries over the runner's amd64 system.
+          deps="$RUNNER_TEMP/rv-deps"
+          mkdir -p "$deps"/{deb,root,lists/partial}
+          cd "$deps/deb"
+          for suite in noble noble-updates noble-security; do
+            echo "deb [arch=riscv64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports $suite main universe"
+          done > "$deps/ports.list"
+          opts=(-o APT::Architecture=riscv64 -o APT::Architectures::=riscv64
+                -o Dir::Etc::sourcelist="$deps/ports.list" -o Dir::Etc::sourceparts=-
+                -o Dir::State::Lists="$deps/lists" -o Acquire::Retries=4)
+          sudo apt-get "${opts[@]}" update -qq
+          apt-get "${opts[@]}" download libssl-dev:riscv64 libssl3t64:riscv64 \
+            libcap-dev:riscv64 libcap2:riscv64 libseccomp-dev:riscv64 libseccomp2:riscv64 \
+            zlib1g-dev:riscv64 zlib1g:riscv64 ripgrep:riscv64 libpcre2-8-0:riscv64
+          for pkg in *.deb; do
+            test "$(dpkg-deb -f "$pkg" Architecture)" = riscv64
+            dpkg-deb -x "$pkg" "$deps/root"
+          done
+          sha256sum *.deb > "$deps/debs.sha256"
+          # Flatten only the target's multiarch headers (e.g. opensslconf.h).
+          cp -a "$deps/root/usr/include/riscv64-linux-gnu/." "$deps/root/usr/include/"
+          echo "RVROOT=$deps/root" >> "$GITHUB_ENV"
+
+      - name: Set target-only flags and exercise the selected ISA on QEMU
+        run: |
+          set -euo pipefail
+          case "$ISA" in
+            rv64gcvb) march=rv64gcv_zba_zbb_zbs; features='-Ctarget-feature=+v,+zba,+zbb,+zbs' ;;
+            rv64gc)   march=rv64gc; features='' ;;
+            *) exit 2 ;;
+          esac
+          lib="$RVROOT/usr/lib/riscv64-linux-gnu"
+          inc="$RVROOT/usr/include"
+          cflags="-march=$march -mabi=lp64d -I$inc"
+          cpu='rv64,v=true,vlen=256,elen=64,vext_spec=v1.0,zba=true,zbb=true,zbs=true'
+          if [[ $ISA == rv64gc ]]; then cpu='rv64,v=false'; fi
+          {
+            echo "QEMU_CPU=$cpu"
+            echo "RVLIB=$lib"
+            echo "MARCH=$march"
+            echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc"
+            echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUSTFLAGS=$features -Lnative=$lib -Clink-arg=-Wl,-rpath-link,$lib"
+            echo "CC_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-gcc"
+            echo "CXX_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-g++"
+            echo "AR_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-ar"
+            echo "CFLAGS_riscv64gc_unknown_linux_gnu=$cflags"
+            echo "CXXFLAGS_riscv64gc_unknown_linux_gnu=$cflags"
+            echo "PKG_CONFIG_ALLOW_CROSS_riscv64gc_unknown_linux_gnu=1"
+            echo "PKG_CONFIG_SYSROOT_DIR_riscv64gc_unknown_linux_gnu=$RVROOT"
+            echo "PKG_CONFIG_LIBDIR_riscv64gc_unknown_linux_gnu=$lib/pkgconfig:$RVROOT/usr/share/pkgconfig"
+            echo "RISCV64GC_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR=$lib"
+            echo "RISCV64GC_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR=$inc"
+            echo "RUSTY_V8_GLIBC_PREFIX=/usr/riscv64-linux-gnu"
+            echo "V8_FROM_SOURCE=1"
+            echo "CARGO_BUILD_JOBS=$(( $(nproc) >= 4 ? 3 : 2 ))"
+          } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/isa.c" <<'C'
+          #include <openssl/crypto.h>
+          int main(void) {
+          #ifdef __riscv_vector
+            __asm__ volatile ("vsetivli t0, 1, e8, m1, ta, ma\n\t"
+                              "vmv.v.i v0, 1\n\tsh1add t0, zero, t0\n\t"
+                              "clz t0, t0\n\tbseti t0, t0, 1" ::: "t0");
+          #elif defined(REQUIRE_RVV)
+          #error "compiler did not enable RVV"
+          #endif
+            return OpenSSL_version_num() == 0;
+          }
+          C
+          opt=()
+          if [[ $ISA == rv64gcvb ]]; then opt+=(-DREQUIRE_RVV); fi
+          riscv64-linux-gnu-gcc -march="$march" -mabi=lp64d -I"$inc" "${opt[@]}" \
+            "$RUNNER_TEMP/isa.c" -L"$lib" -lcrypto -o "$RUNNER_TEMP/probe"
+          riscv64-linux-gnu-readelf -A "$RUNNER_TEMP/probe"
+          qemu-riscv64 -cpu "$cpu" -L /usr/riscv64-linux-gnu -E LD_LIBRARY_PATH="$lib" "$RUNNER_TEMP/probe"
+
+      - name: Resolve only workspace version changes and build from source
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          # OpenAI release commits change workspace.package.version from 0.0.0.
+          # Reject any change to an external package version, source or checksum.
+          cp Cargo.lock "$RUNNER_TEMP/original.lock"
+          cargo update --workspace
+          python3 - "$RUNNER_TEMP/original.lock" <<'PY'
+          import sys, tomllib
+          def external(p):
+              with open(p, 'rb') as f:
+                  return {(x["name"],x["version"],x["source"],x.get("checksum"))
+                          for x in tomllib.load(f)["package"] if "source" in x}
+          if external(sys.argv[1]) != external("Cargo.lock"):
+              raise SystemExit("Unexpected external dependency changes")
+          PY
+          out="$GITHUB_WORKSPACE/stage"
+          obj="target/$TARGET/release"
+          mkdir -p "$out"/{bin,info}
+          build=(cargo build --locked --release --target "$TARGET" --timings)
+          if [[ $PART == cli ]]; then
+            mkdir -p "$out"/{codex-resources,codex-path}
+            "${build[@]}" --bin bwrap
+            install -m755 "$obj/bwrap" "$out/codex-resources/bwrap"
+            riscv64-linux-gnu-strip --strip-unneeded "$out/codex-resources/bwrap"
+            CODEX_BWRAP_SHA256=$(sha256sum "$out/codex-resources/bwrap" | cut -d' ' -f1)
+            export CODEX_BWRAP_SHA256
+            echo "$CODEX_BWRAP_SHA256  codex-resources/bwrap" > "$out/info/bwrap.sha256"
+            "${build[@]}" --bin codex --bin codex-exec-server
+            install -m755 "$obj/codex" "$obj/codex-exec-server" "$out/bin/"
+            install -m755 "$RVROOT/usr/bin/rg" "$out/codex-path/rg"
+            cp ../LICENSE "$out/info/LICENSE-codex"
+            if [[ -f ../NOTICE ]]; then cp ../NOTICE "$out/info/NOTICE-codex"; fi
+            cp "$RVROOT/usr/share/doc/ripgrep/copyright" "$out/info/LICENSE-ripgrep"
+            if [[ -f vendor/bubblewrap/COPYING ]]; then cp vendor/bubblewrap/COPYING "$out/info/LICENSE-bwrap"; fi
+          else
+            # OpenAI's pinned rusty_v8 source, not a prebuilt x86/ARM archive.
+            export GN_ARGS='symbol_level=0'
+            export NINJA="$RUNNER_TEMP/limited-ninja"
+            printf '#!/bin/sh\nexec /usr/bin/ninja "$@" -j%s\n' "$CARGO_BUILD_JOBS" > "$NINJA"
+            chmod +x "$NINJA"
+            "${build[@]}" --bin codex-code-mode-host
+            install -m755 "$obj/codex-code-mode-host" "$out/bin/"
+          fi
+          riscv64-linux-gnu-strip --strip-unneeded "$out"/bin/*
+          git -C .. diff --exit-code -- . ':(exclude)codex-rs/Cargo.lock'
+          cp Cargo.lock "$out/info/$PART.lock"
+          cp "$RUNNER_TEMP/rv-deps/debs.sha256" "$out/info/$PART-debs.sha256"
+          {
+            git rev-parse HEAD
+            rustc -Vv
+            riscv64-linux-gnu-gcc -dumpfullversion
+            echo "$MARCH / $TARGET / $CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+          } > "$out/info/$PART-build.txt"
+
+      - name: Inspect ELF, resolve libraries and test the CLI without any credentials
+        run: |
+          set -euo pipefail
+          cd stage
+          rv=(timeout 90 qemu-riscv64 -L /usr/riscv64-linux-gnu -E "LD_LIBRARY_PATH=$RVLIB")
+          files=(bin/*)
+          if [[ $PART == cli ]]; then files+=(codex-resources/bwrap codex-path/rg); fi
+          for f in "${files[@]}"; do
+            report="info/$(basename "$f").elf.txt"
+            riscv64-linux-gnu-readelf -hW -lW -AW -dW -VW "$f" > "$report"
+            grep -q 'Machine:.*RISC-V' "$report"
+            grep -q 'double-float ABI' "$report"
+            grep -q '/lib/ld-linux-riscv64-lp64d.so.1' "$report"
+            grep -q 'Shared library: \[libc.so.6\]' "$report"
+            grep 'Tag_RISCV_arch' "$report" || true
+            if [[ $ISA == rv64gcvb && $f == bin/* ]]; then
+              for ext in v zba zbb zbs; do
+                grep -Eq "Tag_RISCV_arch:.*_${ext}[0-9]" "$report" || {
+                  echo "::error::$f does not declare extension $ext"; exit 1;
+                }
+              done
+            fi
+            "${rv[@]}" /usr/riscv64-linux-gnu/lib/ld-linux-riscv64-lp64d.so.1 --list "$f"
+          done
+          if [[ $PART == cli ]]; then
+            sha256sum -c info/bwrap.sha256
+            "${rv[@]}" bin/codex --version | tee info/version.txt
+            grep -F "$VERSION" info/version.txt
+            "${rv[@]}" bin/codex remote-control --help > info/remote-help.txt
+            grep -w start info/remote-help.txt
+            grep -w pair info/remote-help.txt
+            "${rv[@]}" codex-resources/bwrap --version
+            "${rv[@]}" codex-path/rg --version
+          fi
+          grep -hoE 'GLIBC_[0-9.]+' info/*.elf.txt | sort -Vu | tail -1 | tee "info/$PART-glibc.txt"
+          tar -czf "../$PART.tar.gz" .
+
+      - name: Save intermediate files (not a complete installation)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: parts-${{ matrix.part }}-${{ inputs.isa }}
+          path: ${{ matrix.part }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  package:
+    runs-on: ubuntu-24.04
+    if: inputs.bundle
+    needs: build
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          pattern: parts-*-${{ inputs.isa }}
+          merge-multiple: true
+      - name: Combine matching CLI and V8 artifacts
+        run: |
+          set -euo pipefail
+          base="codex-$VERSION-$ISA-gnu"
+          mkdir "$base"
+          for part in cli v8; do tar -xzf "$part.tar.gz" -C "$base"; done
+          (
+            cd "$base"
+            cmp info/cli.lock info/v8.lock
+            cmp info/cli-debs.sha256 info/v8-debs.sha256
+            sha256sum -c info/bwrap.sha256
+            for f in bin/codex bin/codex-code-mode-host bin/codex-exec-server codex-resources/bwrap codex-path/rg; do
+              test -x "$f"
+            done
+            cat > codex-package.json <<JSON
+          {
+            "layoutVersion": 1,
+            "version": "$VERSION",
+            "target": "$TARGET",
+            "variant": "codex",
+            "entrypoint": "bin/codex",
+            "execServer": "bin/codex-exec-server",
+            "resourcesDir": "codex-resources",
+            "pathDir": "codex-path"
+          }
+          JSON
+            sha256sum bin/* codex-resources/bwrap codex-path/rg codex-package.json > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            sort -Vu info/*-glibc.txt | tail -1 > ../GLIBC-required.txt
+            # Run this on the RV2 itself before signing in. The script only
+            # checks the local package and the ability to load its helpers.
+            cat > check-rv2.sh <<'CHECK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          test "$(uname -m)" = riscv64 || { echo "Expected riscv64 Linux"; exit 1; }
+          sha256sum -c SHA256SUMS
+          have=$(getconf GNU_LIBC_VERSION | awk '{print $NF}')
+          need=$(sort -Vu info/*-glibc.txt | tail -1 | cut -d_ -f2)
+          echo "glibc: $have (minimum symbol version $need)"
+          dpkg --compare-versions "$have" ge "$need" || { echo "glibc is too old for this package."; exit 1; }
+          if grep -q '^rv64gcv_' info/cli-build.txt; then
+            isa=$(awk '/^isa[[:space:]]*:/ {print $3; exit}' /proc/cpuinfo)
+            echo "Kernel reports: $isa"
+            [[ ${isa%%_*} == rv64*v* ]] || { echo "RVV is not advertised. Try the rv64gc build."; exit 1; }
+            if [[ ${isa%%_*} != *b* ]]; then
+              for ext in zba zbb zbs; do
+                [[ "_${isa}_" == *"_${ext}_"* ]] || { echo "Cannot confirm $ext; try rv64gc."; exit 1; }
+              done
+            fi
+          fi
+          for f in bin/* codex-resources/bwrap codex-path/rg; do
+            /lib/ld-linux-riscv64-lp64d.so.1 --list "$f" >/dev/null
+          done
+          ./bin/codex --version
+          ./bin/codex remote-control --help
+          ./codex-resources/bwrap --version
+          ./codex-path/rg --version
+          echo "Local checks passed. Pairing has not been tested."
+          CHECK
+            chmod +x check-rv2.sh
+            sha256sum check-rv2.sh >> SHA256SUMS
+          )
+          mkdir dist
+          mv GLIBC-required.txt dist/
+          tar -czf "dist/$base.tar.gz" "$base"
+          cd dist
+          sha256sum "$base.tar.gz" > SHA256SUMS
+          echo "Highest required glibc symbol: $(cat GLIBC-required.txt)" >> "$GITHUB_STEP_SUMMARY"
+          echo "QEMU checks only. Test interactive use and Remote Control on the board." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the package for the board
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: codex-rv2-${{ inputs.isa }}-glibc
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
